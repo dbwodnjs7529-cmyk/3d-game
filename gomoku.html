@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>3D 오목</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d2230; font-family: system-ui, "Malgun Gothic", sans-serif; }
+  #ui {
+    position: fixed; top: 12px; left: 12px; color: #eef; background: rgba(15,18,28,.78);
+    padding: 12px 14px; border-radius: 12px; min-width: 230px; backdrop-filter: blur(4px);
+    box-shadow: 0 4px 18px rgba(0,0,0,.35); user-select: none;
+  }
+  #title { font-weight: 700; font-size: 18px; margin-bottom: 6px; }
+  #status { font-size: 15px; margin-bottom: 4px; min-height: 20px; }
+  #status.over { color: #ffd54f; font-weight: 700; }
+  #count { font-size: 12px; opacity: .7; }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  button { background: #3b4a6b; color: #fff; border: 0; border-radius: 8px; padding: 6px 10px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #4d5f88; }
+  #help { font-size: 11px; opacity: .65; margin-top: 8px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="ui">
+  <div id="title">⚫ 3D 오목</div>
+  <div id="status"></div>
+  <div id="count"></div>
+  <div class="btns">
+    <button onclick="location.href='index.html'">← 메뉴</button>
+    <button id="btnNew">새 게임</button>
+    <button id="btnUndo">되돌리기</button>
+    <button id="btnMode"></button>
+  </div>
+  <div id="help">클릭: 돌 놓기 · 드래그: 회전 · 휠: 확대/축소<br>가로·세로·대각선으로 5개를 먼저 이으면 승리!</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* === 오목 규칙 / AI === */
+const N = 15;
+const DIRS = [[1, 0], [0, 1], [1, 1], [1, -1]];
+const inside = (r, c) => r >= 0 && r < N && c >= 0 && c < N;
+const emptyBoard = () => [...Array(N)].map(() => Array(N).fill(0));
+
+// (r,c)에서 한 방향으로 p 돌이 몇 개 이어지는지 + 그 끝이 비어 있는지
+function countDir(b, r, c, dr, dc, p) {
+  let n = 0; r += dr; c += dc;
+  while (inside(r, c) && b[r][c] === p) { n++; r += dr; c += dc; }
+  return [n, inside(r, c) && b[r][c] === 0];
+}
+
+// 방금 둔 (r,c)로 5목이 완성됐으면 그 칸들을 반환
+function winLine(b, r, c) {
+  const p = b[r][c];
+  if (!p) return null;
+  for (const [dr, dc] of DIRS) {
+    const cells = [[r, c]];
+    for (const s of [1, -1]) {
+      let rr = r + dr * s, cc = c + dc * s;
+      while (inside(rr, cc) && b[rr][cc] === p) { cells.push([rr, cc]); rr += dr * s; cc += dc * s; }
+    }
+    if (cells.length >= 5) return cells;
+  }
+  return null;
+}
+
+function patScore(cnt, open) {
+  if (cnt >= 5) return 1e6;
+  if (cnt === 4) return open === 2 ? 1e5 : open === 1 ? 1e4 : 0;
+  if (cnt === 3) return open === 2 ? 5e3 : open === 1 ? 400 : 0;
+  if (cnt === 2) return open === 2 ? 200 : open === 1 ? 30 : 0;
+  return open === 2 ? 10 : open === 1 ? 2 : 0;
+}
+
+// p가 (r,c)에 뒀을 때의 가치
+function cellScore(b, r, c, p) {
+  let s = 0;
+  for (const [dr, dc] of DIRS) {
+    const [n1, o1] = countDir(b, r, c, dr, dc, p);
+    const [n2, o2] = countDir(b, r, c, -dr, -dc, p);
+    s += patScore(1 + n1 + n2, (o1 ? 1 : 0) + (o2 ? 1 : 0));
+  }
+  return s;
+}
+
+function near(b, r, c) {
+  for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+    if (inside(r + dr, c + dc) && b[r + dr][c + dc]) return true;
+  }
+  return false;
+}
+
+function aiMove(b, me) {
+  const op = 3 - me;
+  let best = -Infinity, cands = [];
+  for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+    if (b[r][c] || !near(b, r, c)) continue;
+    const s = cellScore(b, r, c, me) + cellScore(b, r, c, op) * 0.9 - (Math.abs(r - 7) + Math.abs(c - 7)) * 0.1;
+    if (s > best + 1e-9) { best = s; cands = [[r, c]]; }
+    else if (Math.abs(s - best) < 1e-9) cands.push([r, c]);
+  }
+  if (!cands.length) return [7, 7];
+  return cands[Math.floor(Math.random() * cands.length)];
+}
+
+/* === 3D 장면 === */
+const S = 0.6; // 칸 간격
+const pos = (r, c) => new THREE.Vector3((c - 7) * S, 0, (r - 7) * S);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1d2230);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 11, 8);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.enablePan = false;
+controls.maxPolarAngle = Math.PI * 0.45;
+controls.minDistance = 6;
+controls.maxDistance = 22;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(4, 12, 5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -7, right: 7, top: 7, bottom: -7, near: 1, far: 30 });
+scene.add(sun);
+
+// 바둑판
+const board3d = new THREE.Mesh(new THREE.BoxGeometry(N * S + 0.6, 0.5, N * S + 0.6), new THREE.MeshStandardMaterial({ color: 0xd9a95b, roughness: 0.65 }));
+board3d.position.y = -0.25; board3d.receiveShadow = true; scene.add(board3d);
+const table = new THREE.Mesh(new THREE.CylinderGeometry(14, 14, 0.2, 48), new THREE.MeshStandardMaterial({ color: 0x2a2f40, roughness: 0.9 }));
+table.position.y = -0.6; table.receiveShadow = true; scene.add(table);
+
+const linePts = [], H = 7 * S;
+for (let i = 0; i < N; i++) {
+  const t = (i - 7) * S;
+  linePts.push(-H, 0.002, t, H, 0.002, t, t, 0.002, -H, t, 0.002, H);
+}
+const lineGeo = new THREE.BufferGeometry();
+lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(linePts, 3));
+scene.add(new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ color: 0x4a3115 })));
+const starGeo = new THREE.CircleGeometry(0.07, 16), starMat = new THREE.MeshBasicMaterial({ color: 0x4a3115 });
+for (const [r, c] of [[3, 3], [3, 11], [11, 3], [11, 11], [7, 7]]) {
+  const m = new THREE.Mesh(starGeo, starMat); m.rotation.x = -Math.PI / 2;
+  m.position.copy(pos(r, c)); m.position.y = 0.003; scene.add(m);
+}
+
+// 돌
+const R = 0.27, SY = 0.45, REST = R * SY;
+const stoneGeo = new THREE.SphereGeometry(R, 32, 16);
+const MAT = {
+  1: new THREE.MeshStandardMaterial({ color: 0x151518, roughness: 0.25, metalness: 0.1 }),
+  2: new THREE.MeshStandardMaterial({ color: 0xf4f1ea, roughness: 0.3 }),
+};
+function makeStone(p) {
+  const m = new THREE.Mesh(stoneGeo, MAT[p]);
+  m.scale.y = SY; m.castShadow = true; m.receiveShadow = true;
+  return m;
+}
+const stonesGroup = new THREE.Group(); scene.add(stonesGroup);
+const stones = new Map(); // key r*N+c -> mesh
+let drops = [];
+
+const ghost = makeStone(1);
+ghost.material = MAT[1].clone(); ghost.material.transparent = true; ghost.material.opacity = 0.45;
+ghost.castShadow = false; ghost.visible = false; ghost.position.y = REST; scene.add(ghost);
+
+const lastMark = new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 8), new THREE.MeshBasicMaterial({ color: 0xff4d4d }));
+lastMark.visible = false; scene.add(lastMark);
+
+const winGroup = new THREE.Group(); scene.add(winGroup);
+const winRingGeo = new THREE.RingGeometry(0.3, 0.38, 32);
+const winRingMat = new THREE.MeshBasicMaterial({ color: 0xffd54f, side: THREE.DoubleSide });
+
+/* === 게임 진행 === */
+const $ = id => document.getElementById(id);
+let board, moves, turn, gameOver, winner, thinking = false;
+let mode = 'ai'; // 'ai' = 나(흑) vs AI(백), 'pvp' = 2인
+const NAME = { 1: '⚫ 흑', 2: '⚪ 백' };
+
+function newGame() {
+  board = emptyBoard(); moves = []; turn = 1; gameOver = false; winner = 0;
+  stonesGroup.clear(); stones.clear(); drops = []; winGroup.clear(); lastMark.visible = false;
+  updateUI();
+}
+
+function place(r, c) {
+  board[r][c] = turn; moves.push([r, c]);
+  const m = makeStone(turn); const to = pos(r, c);
+  m.position.set(to.x, 2.2, to.z); stonesGroup.add(m); stones.set(r * N + c, m);
+  drops.push({ mesh: m, vy: 0 });
+  lastMark.visible = false; lastMark.userData.pending = [r, c];
+  const line = winLine(board, r, c);
+  if (line) {
+    gameOver = true; winner = turn;
+    for (const [rr, cc] of line) {
+      const ring = new THREE.Mesh(winRingGeo, winRingMat); ring.rotation.x = -Math.PI / 2;
+      ring.position.copy(pos(rr, cc)); ring.position.y = 0.01; winGroup.add(ring);
+    }
+  } else if (moves.length === N * N) gameOver = true;
+  turn = 3 - turn;
+  updateUI();
+  if (mode === 'ai' && turn === 2 && !gameOver) aiTurn();
+}
+
+function aiTurn() {
+  thinking = true; updateUI();
+  setTimeout(() => { thinking = false; const [r, c] = aiMove(board, 2); place(r, c); }, 400);
+}
+
+function undo() {
+  if (thinking || !moves.length) return;
+  const popOne = () => {
+    const [r, c] = moves.pop(); board[r][c] = 0;
+    const m = stones.get(r * N + c); stonesGroup.remove(m); stones.delete(r * N + c);
+    drops = drops.filter(d => d.mesh !== m);
+    turn = 3 - turn;
+  };
+  popOne();
+  if (mode === 'ai' && turn === 2 && moves.length) popOne();
+  gameOver = false; winner = 0; winGroup.clear();
+  if (moves.length) { const [r, c] = moves[moves.length - 1]; setLastMark(r, c); } else lastMark.visible = false;
+  updateUI();
+}
+
+function setLastMark(r, c) {
+  const p = pos(r, c); lastMark.position.set(p.x, REST * 2 + 0.01, p.z); lastMark.visible = true;
+}
+
+function updateUI() {
+  const st = $('status'); st.className = '';
+  if (gameOver) { st.className = 'over'; st.textContent = winner ? `${NAME[winner]} 승리! 🎉` : '무승부'; }
+  else if (thinking) st.textContent = '🤔 AI가 생각 중...';
+  else st.textContent = `${NAME[turn]} 차례`;
+  $('count').textContent = `${moves.length}수째`;
+  $('btnMode').textContent = mode === 'ai' ? '모드: vs AI' : '모드: 2인';
+  ghost.material.color.copy(MAT[turn].color);
+}
+
+// 마우스 → 교차점
+const ray = new THREE.Raycaster(), ptr = new THREE.Vector2(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hitPt = new THREE.Vector3();
+function pick(e) {
+  ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  ray.setFromCamera(ptr, camera);
+  if (!ray.ray.intersectPlane(plane, hitPt)) return null;
+  const c = Math.round(hitPt.x / S + 7), r = Math.round(hitPt.z / S + 7);
+  return inside(r, c) ? [r, c] : null;
+}
+const canPlay = () => !gameOver && !thinking && !(mode === 'ai' && turn === 2);
+
+let downPos = null;
+renderer.domElement.addEventListener('pointerdown', e => { downPos = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointermove', e => {
+  const p = canPlay() && pick(e);
+  if (p && !board[p[0]][p[1]]) { const v = pos(p[0], p[1]); ghost.position.set(v.x, REST, v.z); ghost.visible = true; }
+  else ghost.visible = false;
+});
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!downPos || Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]) > 6) return;
+  if (!canPlay()) return;
+  const p = pick(e);
+  if (p && !board[p[0]][p[1]]) { ghost.visible = false; place(p[0], p[1]); }
+});
+
+$('btnNew').onclick = () => { if (!thinking) newGame(); };
+$('btnUndo').onclick = undo;
+$('btnMode').onclick = () => {
+  if (thinking) return;
+  mode = mode === 'ai' ? 'pvp' : 'ai'; updateUI();
+  if (mode === 'ai' && turn === 2 && !gameOver) aiTurn();
+};
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let prev = performance.now();
+renderer.setAnimationLoop(now => {
+  const dt = Math.min(0.05, (now - prev) / 1000); prev = now;
+  drops = drops.filter(d => {
+    d.vy -= 30 * dt; d.mesh.position.y += d.vy * dt;
+    if (d.mesh.position.y <= REST) {
+      d.mesh.position.y = REST;
+      const p = lastMark.userData.pending;
+      if (p && stones.get(p[0] * N + p[1]) === d.mesh) setLastMark(p[0], p[1]);
+      return false;
+    }
+    return true;
+  });
+  winGroup.children.forEach(m => m.scale.setScalar(1 + Math.sin(now / 200) * 0.08));
+  controls.update();
+  renderer.render(scene, camera);
+});
+
+newGame();
+</script>
+</body>
+</html>

@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>3D 체스</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d2230; font-family: system-ui, "Malgun Gothic", sans-serif; }
+  #ui {
+    position: fixed; top: 12px; left: 12px; color: #eef; background: rgba(15,18,28,.78);
+    padding: 12px 14px; border-radius: 12px; min-width: 230px; backdrop-filter: blur(4px);
+    box-shadow: 0 4px 18px rgba(0,0,0,.35); user-select: none;
+  }
+  #title { font-weight: 700; font-size: 18px; margin-bottom: 6px; }
+  #status { font-size: 15px; margin-bottom: 8px; min-height: 20px; }
+  #status.check { color: #ff8a80; font-weight: 700; }
+  #status.over { color: #ffd54f; font-weight: 700; }
+  .caps { font-size: 20px; line-height: 1.2; min-height: 24px; }
+  .caps small { font-size: 11px; opacity: .7; display: block; }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  button {
+    background: #3b4a6b; color: #fff; border: 0; border-radius: 8px; padding: 6px 10px;
+    font-size: 13px; cursor: pointer;
+  }
+  button:hover { background: #4d5f88; }
+  #help { font-size: 11px; opacity: .65; margin-top: 8px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="ui">
+  <div id="title">♞ 3D 체스</div>
+  <div id="status"></div>
+  <div class="caps"><small>백이 잡은 말</small><span id="capW"></span></div>
+  <div class="caps"><small>흑이 잡은 말</small><span id="capB"></span></div>
+  <div class="btns">
+    <button onclick="location.href='index.html'">← 메뉴</button>
+    <button id="btnNew">새 게임</button>
+    <button id="btnUndo">되돌리기</button>
+    <button id="btnMode"></button>
+    <button id="btnFlip">시점 전환</button>
+  </div>
+  <div id="help">클릭: 말 선택·이동 · 드래그: 회전 · 휠: 확대/축소</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* ================= 체스 규칙 (순수 데이터) ================= */
+const PV = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+const KN = [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]];
+const KG = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+const RD = [[1,0],[-1,0],[0,1],[0,-1]];
+const BD = [[1,1],[1,-1],[-1,1],[-1,-1]];
+const inB = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+const at = (b, r, c) => inB(r, c) ? b[r][c] : null;
+const opp = c => c === 'w' ? 'b' : 'w';
+
+function initState() {
+  let id = 0;
+  const b = [...Array(8)].map(() => Array(8).fill(null));
+  const back = 'rnbqkbnr';
+  for (let c = 0; c < 8; c++) {
+    b[0][c] = { id: id++, t: back[c], c: 'w', m: false };
+    b[1][c] = { id: id++, t: 'p', c: 'w', m: false };
+    b[6][c] = { id: id++, t: 'p', c: 'b', m: false };
+    b[7][c] = { id: id++, t: back[c], c: 'b', m: false };
+  }
+  return { b, turn: 'w', ep: null };
+}
+const clone = s => ({ b: s.b.map(row => row.map(p => p ? { ...p } : null)), turn: s.turn, ep: s.ep });
+
+function attacked(b, r, c, by) {
+  const d = by === 'w' ? 1 : -1;
+  for (const dc of [-1, 1]) { const p = at(b, r - d, c + dc); if (p && p.c === by && p.t === 'p') return true; }
+  for (const [dr, dc] of KN) { const p = at(b, r + dr, c + dc); if (p && p.c === by && p.t === 'n') return true; }
+  for (const [dr, dc] of KG) { const p = at(b, r + dr, c + dc); if (p && p.c === by && p.t === 'k') return true; }
+  const slide = (dirs, types) => {
+    for (const [dr, dc] of dirs) {
+      let rr = r + dr, cc = c + dc;
+      while (inB(rr, cc)) {
+        const p = b[rr][cc];
+        if (p) { if (p.c === by && types.includes(p.t)) return true; break; }
+        rr += dr; cc += dc;
+      }
+    }
+    return false;
+  };
+  return slide(RD, 'rq') || slide(BD, 'bq');
+}
+
+function pseudo(s, r, c) {
+  const b = s.b, p = b[r][c], out = [], me = p.c, op = opp(me);
+  const push = (tr, tc, extra = {}) => out.push({ fr: r, fc: c, tr, tc, cap: b[tr][tc], ...extra });
+  const steps = dirs => { for (const [dr, dc] of dirs) { const tr = r + dr, tc = c + dc; if (inB(tr, tc) && (!b[tr][tc] || b[tr][tc].c === op)) push(tr, tc); } };
+  const slides = dirs => {
+    for (const [dr, dc] of dirs) {
+      let tr = r + dr, tc = c + dc;
+      while (inB(tr, tc)) { const t = b[tr][tc]; if (t) { if (t.c === op) push(tr, tc); break; } push(tr, tc); tr += dr; tc += dc; }
+    }
+  };
+  switch (p.t) {
+    case 'p': {
+      const d = me === 'w' ? 1 : -1, start = me === 'w' ? 1 : 6, last = me === 'w' ? 7 : 0;
+      const pr = (tr, tc, ex = {}) => push(tr, tc, tr === last ? { ...ex, promo: 'q' } : ex);
+      if (inB(r + d, c) && !b[r + d][c]) {
+        pr(r + d, c);
+        if (r === start && !b[r + 2 * d][c]) push(r + 2 * d, c, { dbl: true });
+      }
+      for (const dc of [-1, 1]) {
+        const tr = r + d, tc = c + dc;
+        if (!inB(tr, tc)) continue;
+        const t = b[tr][tc];
+        if (t && t.c === op) pr(tr, tc);
+        else if (s.ep && s.ep[0] === tr && s.ep[1] === tc) push(tr, tc, { epCap: true, cap: b[r][tc] });
+      }
+      break;
+    }
+    case 'n': steps(KN); break;
+    case 'b': slides(BD); break;
+    case 'r': slides(RD); break;
+    case 'q': slides(RD); slides(BD); break;
+    case 'k': {
+      steps(KG);
+      if (!p.m && c === 4 && !attacked(b, r, 4, op)) {
+        const rk = b[r][7];
+        if (rk && rk.t === 'r' && rk.c === me && !rk.m && !b[r][5] && !b[r][6] && !attacked(b, r, 5, op) && !attacked(b, r, 6, op)) push(r, 6, { castle: 'k' });
+        const rq = b[r][0];
+        if (rq && rq.t === 'r' && rq.c === me && !rq.m && !b[r][1] && !b[r][2] && !b[r][3] && !attacked(b, r, 3, op) && !attacked(b, r, 2, op)) push(r, 2, { castle: 'q' });
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+function applyMove(s, m) {
+  const n = clone(s), b = n.b, p = b[m.fr][m.fc];
+  b[m.tr][m.tc] = p; b[m.fr][m.fc] = null; p.m = true;
+  if (m.epCap) b[m.fr][m.tc] = null;
+  if (m.castle === 'k') { b[m.fr][5] = b[m.fr][7]; b[m.fr][7] = null; b[m.fr][5].m = true; }
+  if (m.castle === 'q') { b[m.fr][3] = b[m.fr][0]; b[m.fr][0] = null; b[m.fr][3].m = true; }
+  if (m.promo) p.t = m.promo;
+  n.ep = m.dbl ? [(m.fr + m.tr) / 2, m.fc] : null;
+  n.turn = opp(s.turn);
+  return n;
+}
+
+function kingPos(b, color) {
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) { const p = b[r][c]; if (p && p.t === 'k' && p.c === color) return [r, c]; }
+  return null;
+}
+function inCheck(s, color) { const k = kingPos(s.b, color); return k && attacked(s.b, k[0], k[1], opp(color)); }
+
+function legalFrom(s, r, c) {
+  return pseudo(s, r, c).filter(m => !inCheck(applyMove(s, m), s.turn));
+}
+function allLegal(s) {
+  const out = [];
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const p = s.b[r][c];
+    if (p && p.c === s.turn) out.push(...legalFrom(s, r, c));
+  }
+  return out;
+}
+
+/* ================= 간단한 AI (알파-베타 3수) ================= */
+function evaluate(s) {
+  let sc = 0;
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const p = s.b[r][c]; if (!p) continue;
+    let v = PV[p.t];
+    if (p.t === 'p' || p.t === 'n' || p.t === 'b') v += (3.5 - Math.abs(c - 3.5)) * (3.5 - Math.abs(r - 3.5)) * 3;
+    if (p.t === 'p') v += (p.c === 'w' ? r - 1 : 6 - r) * 6;
+    sc += p.c === 'w' ? v : -v;
+  }
+  return sc;
+}
+const order = ms => ms.sort((a, b) => (b.cap ? PV[b.cap.t] + 10 : 0) - (a.cap ? PV[a.cap.t] + 10 : 0));
+
+function negamax(s, depth, alpha, beta) {
+  if (depth === 0) return (s.turn === 'w' ? 1 : -1) * evaluate(s);
+  const moves = allLegal(s);
+  if (!moves.length) return inCheck(s, s.turn) ? -100000 - depth : 0;
+  let best = -Infinity;
+  for (const m of order(moves)) {
+    const v = -negamax(applyMove(s, m), depth - 1, -beta, -alpha);
+    if (v > best) best = v;
+    if (v > alpha) alpha = v;
+    if (alpha >= beta) break;
+  }
+  return best;
+}
+function bestMove(s, depth = 3) {
+  const moves = order(allLegal(s));
+  let best = null, bestV = -Infinity;
+  for (const m of moves) {
+    const v = -negamax(applyMove(s, m), depth - 1, -Infinity, Infinity) + Math.random() * 8;
+    if (v > bestV) { bestV = v; best = m; }
+  }
+  return best;
+}
+
+/* ================= 3D 장면 ================= */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1d2230);
+scene.fog = new THREE.Fog(0x1d2230, 18, 40);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 9.5, 8.5);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.enablePan = false;
+controls.maxPolarAngle = Math.PI * 0.45;
+controls.minDistance = 6;
+controls.maxDistance = 20;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(5, 11, 4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -7, right: 7, top: 7, bottom: -7, near: 1, far: 30 });
+scene.add(sun);
+
+// 보드
+const frame = new THREE.Mesh(new THREE.BoxGeometry(9.3, 0.4, 9.3), new THREE.MeshStandardMaterial({ color: 0x5a3a22, roughness: 0.7 }));
+frame.position.y = -0.3; frame.receiveShadow = true; scene.add(frame);
+const table = new THREE.Mesh(new THREE.CylinderGeometry(14, 14, 0.2, 48), new THREE.MeshStandardMaterial({ color: 0x2a2f40, roughness: 0.9 }));
+table.position.y = -0.6; table.receiveShadow = true; scene.add(table);
+
+const matLight = new THREE.MeshStandardMaterial({ color: 0xead9b8, roughness: 0.6 });
+const matDark = new THREE.MeshStandardMaterial({ color: 0x8a5a3b, roughness: 0.6 });
+const sqGeo = new THREE.BoxGeometry(1, 0.1, 1);
+const sqPos = (r, c) => new THREE.Vector3(c - 3.5, 0, 3.5 - r);
+for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+  const sq = new THREE.Mesh(sqGeo, (r + c) % 2 ? matLight : matDark);
+  sq.position.copy(sqPos(r, c)); sq.position.y = -0.05;
+  sq.receiveShadow = true; scene.add(sq);
+}
+
+// 말 모델 (기본 도형으로 조합)
+const matW = new THREE.MeshStandardMaterial({ color: 0xf2ead8, roughness: 0.35, metalness: 0.05 });
+const matB = new THREE.MeshStandardMaterial({ color: 0x2b2b31, roughness: 0.3, metalness: 0.15 });
+const V = a => a.map(([x, y]) => new THREE.Vector2(x, y));
+const BASE = [[0, 0], [.38, 0], [.38, .07], [.33, .1], [.33, .13], [.27, .17]];
+
+function makePiece(t, color) {
+  const mat = color === 'w' ? matW : matB;
+  const g = new THREE.Group();
+  const add = (geo, x = 0, y = 0, z = 0) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true; g.add(m); return m;
+  };
+  const lathe = pts => add(new THREE.LatheGeometry(V([...BASE, ...pts]), 32));
+  switch (t) {
+    case 'p':
+      lathe([[.17, .24], [.12, .42], [.2, .45], [.2, .49], [.1, .52], [0, .52]]);
+      add(new THREE.SphereGeometry(.16, 24, 16), 0, .64, 0);
+      break;
+    case 'r':
+      lathe([[.24, .24], [.22, .6], [.3, .64], [.3, .82], [0, .82]]);
+      for (let i = 0; i < 4; i++) {
+        const a = i * Math.PI / 2 + Math.PI / 4;
+        add(new THREE.BoxGeometry(.13, .12, .13), Math.cos(a) * .21, .88, Math.sin(a) * .21).rotation.y = -a;
+      }
+      break;
+    case 'n': {
+      lathe([[.24, .24], [.2, .36], [.26, .4], [0, .4]]);
+      add(new THREE.BoxGeometry(.24, .5, .34), 0, .62, .04).rotation.x = 0.2;
+      add(new THREE.BoxGeometry(.22, .2, .46), 0, .8, -.12).rotation.x = -0.35;
+      add(new THREE.ConeGeometry(.05, .14, 8), .07, .97, .1);
+      add(new THREE.ConeGeometry(.05, .14, 8), -.07, .97, .1);
+      break;
+    }
+    case 'b':
+      lathe([[.2, .24], [.13, .55], [.22, .6], [.22, .64], [.12, .67], [0, .67]]);
+      add(new THREE.SphereGeometry(.17, 24, 16), 0, .84, 0).scale.set(1, 1.35, 1);
+      add(new THREE.SphereGeometry(.05, 12, 8), 0, 1.09, 0);
+      break;
+    case 'q':
+      lathe([[.24, .24], [.15, .66], [.25, .72], [.25, .76], [.16, .8], [.25, .98], [0, .94]]);
+      for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4; add(new THREE.SphereGeometry(.045, 10, 8), Math.cos(a) * .23, 1.0, Math.sin(a) * .23); }
+      add(new THREE.SphereGeometry(.08, 16, 12), 0, 1.05, 0);
+      break;
+    case 'k':
+      lathe([[.25, .24], [.16, .7], [.26, .76], [.26, .8], [.17, .84], [.24, 1.0], [0, 1.0]]);
+      add(new THREE.BoxGeometry(.07, .28, .07), 0, 1.14, 0);
+      add(new THREE.BoxGeometry(.22, .07, .07), 0, 1.17, 0);
+      break;
+  }
+  if (color === 'b') g.rotation.y = Math.PI;
+  g.userData.t = t;
+  return g;
+}
+
+// 말 메시 ↔ 상태 동기화
+const piecesGroup = new THREE.Group(); scene.add(piecesGroup);
+const meshes = new Map();
+let anims = [];
+
+function sync(animate) {
+  const now = performance.now(), alive = new Set();
+  const addAnim = a => { anims = anims.filter(x => x.mesh !== a.mesh); anims.push(a); };
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const p = state.b[r][c]; if (!p) continue;
+    alive.add(p.id);
+    let m = meshes.get(p.id);
+    const to = sqPos(r, c);
+    if (m && m.userData.t !== p.t) { piecesGroup.remove(m); m = null; } // 승진
+    if (!m) {
+      m = makePiece(p.t, p.c); m.position.copy(to);
+      piecesGroup.add(m); meshes.set(p.id, m);
+      if (animate) { m.scale.setScalar(0.01); addAnim({ kind: 'grow', mesh: m, t0: now + 150, dur: 300 }); }
+    } else if (m.position.distanceTo(to) > 0.01) {
+      if (animate) addAnim({ kind: 'move', mesh: m, from: m.position.clone(), to, t0: now, dur: 380 });
+      else m.position.copy(to);
+    } else { m.scale.setScalar(1); }
+  }
+  for (const [id, m] of meshes) {
+    if (alive.has(id)) continue;
+    meshes.delete(id);
+    if (animate) addAnim({ kind: 'die', mesh: m, t0: now + 220, dur: 300 });
+    else piecesGroup.remove(m);
+  }
+}
+
+function updateAnims(now) {
+  const ease = k => k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+  anims = anims.filter(a => {
+    const k = Math.min(1, Math.max(0, (now - a.t0) / a.dur));
+    if (a.kind === 'move') {
+      a.mesh.position.lerpVectors(a.from, a.to, ease(k));
+      a.mesh.position.y = Math.sin(Math.PI * k) * 0.5;
+    } else if (a.kind === 'die') {
+      a.mesh.scale.setScalar(Math.max(0.001, 1 - k));
+      if (k >= 1) piecesGroup.remove(a.mesh);
+    } else if (a.kind === 'grow') {
+      a.mesh.scale.setScalar(Math.max(0.01, ease(k)));
+    }
+    return k < 1;
+  });
+}
+
+// 하이라이트
+const hlGroup = new THREE.Group(); scene.add(hlGroup);
+const hlMat = color => new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55, depthWrite: false });
+const MAT_SEL = hlMat(0xffe066), MAT_LAST = hlMat(0xb5d16b), MAT_MOVE = hlMat(0x2ecc71), MAT_CAP = hlMat(0xff5252), MAT_CHECK = hlMat(0xff1744);
+const planeGeo = new THREE.PlaneGeometry(1, 1), dotGeo = new THREE.CircleGeometry(0.15, 24), ringGeo = new THREE.RingGeometry(0.36, 0.47, 32);
+function hl(geo, mat, r, c, y) {
+  const m = new THREE.Mesh(geo, mat); m.rotation.x = -Math.PI / 2;
+  m.position.copy(sqPos(r, c)); m.position.y = y; hlGroup.add(m);
+}
+function updateHighlights() {
+  hlGroup.clear();
+  if (lastMove) { hl(planeGeo, MAT_LAST, lastMove.fr, lastMove.fc, .002); hl(planeGeo, MAT_LAST, lastMove.tr, lastMove.tc, .002); }
+  if (inCheck(state, state.turn)) { const k = kingPos(state.b, state.turn); hl(planeGeo, MAT_CHECK, k[0], k[1], .003); }
+  if (selected) {
+    hl(planeGeo, MAT_SEL, selected[0], selected[1], .004);
+    for (const m of legal) m.cap ? hl(ringGeo, MAT_CAP, m.tr, m.tc, .005) : hl(dotGeo, MAT_MOVE, m.tr, m.tc, .005);
+  }
+}
+
+/* ================= 게임 진행 ================= */
+const $ = id => document.getElementById(id);
+const SYM = { w: { k: '♔', q: '♕', r: '♖', b: '♗', n: '♘', p: '♙' }, b: { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' } };
+let state, history, selected, legal, lastMove, captured, gameOver, endMsg, thinking = false;
+let mode = 'ai'; // 'ai' = 사람(백) vs AI(흑), 'pvp' = 2인
+
+function newGame() {
+  state = initState(); history = []; selected = null; legal = []; lastMove = null;
+  captured = { w: [], b: [] }; gameOver = false; endMsg = '';
+  for (const m of meshes.values()) piecesGroup.remove(m);
+  meshes.clear(); anims = [];
+  sync(false); updateHighlights(); updateUI();
+}
+
+function checkEnd() {
+  if (allLegal(state).length) { gameOver = false; endMsg = ''; return; }
+  gameOver = true;
+  endMsg = inCheck(state, state.turn)
+    ? `체크메이트! ${state.turn === 'w' ? '흑' : '백'} 승리 🎉`
+    : '스테일메이트 — 무승부';
+}
+
+function doMove(m) {
+  history.push({ state, lastMove, captured: { w: [...captured.w], b: [...captured.b] } });
+  if (m.cap) captured[m.cap.c].push(m.cap.t);
+  state = applyMove(state, m);
+  lastMove = m; selected = null; legal = [];
+  sync(true); checkEnd(); updateHighlights(); updateUI();
+  if (mode === 'ai' && state.turn === 'b' && !gameOver) aiTurn();
+}
+
+function aiTurn() {
+  thinking = true; updateUI();
+  setTimeout(() => {
+    const m = bestMove(state, 3);
+    thinking = false;
+    if (m) doMove(m); else updateUI();
+  }, 450);
+}
+
+function undo() {
+  if (thinking || !history.length) return;
+  let h = history.pop();
+  if (mode === 'ai' && h.state.turn === 'b' && history.length) h = history.pop();
+  ({ state, lastMove, captured } = h);
+  selected = null; legal = [];
+  sync(true); checkEnd(); updateHighlights(); updateUI();
+}
+
+function updateUI() {
+  const st = $('status');
+  st.className = '';
+  if (gameOver) { st.textContent = endMsg; st.className = 'over'; }
+  else if (thinking) st.textContent = '🤔 AI가 생각 중...';
+  else {
+    const who = state.turn === 'w' ? '⚪ 백' : '⚫ 흑';
+    if (inCheck(state, state.turn)) { st.textContent = `${who} 차례 — 체크!`; st.className = 'check'; }
+    else st.textContent = `${who} 차례`;
+  }
+  $('capW').textContent = captured.b.map(t => SYM.b[t]).join('');
+  $('capB').textContent = captured.w.map(t => SYM.w[t]).join('');
+  $('btnMode').textContent = mode === 'ai' ? '모드: vs AI' : '모드: 2인';
+}
+
+// 클릭 처리 (드래그 회전과 구분)
+const ray = new THREE.Raycaster(), ptr = new THREE.Vector2();
+let downPos = null;
+renderer.domElement.addEventListener('pointerdown', e => { downPos = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!downPos || Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]) > 6) return;
+  if (gameOver || thinking) return;
+  if (mode === 'ai' && state.turn === 'b') return;
+  ptr.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  ray.setFromCamera(ptr, camera);
+  const hit = ray.intersectObjects(scene.children, true).find(h => h.object !== table && h.object !== frame);
+  if (!hit) return;
+  const c = Math.round(hit.point.x + 3.5), r = Math.round(3.5 - hit.point.z);
+  if (!inB(r, c)) return;
+  onSquare(r, c);
+});
+
+function onSquare(r, c) {
+  const mv = selected && legal.find(m => m.tr === r && m.tc === c);
+  if (mv) { doMove(mv); return; }
+  const p = state.b[r][c];
+  if (p && p.c === state.turn && !(selected && selected[0] === r && selected[1] === c)) {
+    selected = [r, c]; legal = legalFrom(state, r, c);
+  } else { selected = null; legal = []; }
+  updateHighlights();
+}
+
+// 시점 전환 (보드 중심으로 180° 회전)
+let camAnim = null;
+function flip() {
+  const sph = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+  camAnim = { sph, th0: sph.theta, t0: performance.now(), dur: 700 };
+}
+
+$('btnNew').onclick = () => { if (!thinking) newGame(); };
+$('btnUndo').onclick = undo;
+$('btnMode').onclick = () => {
+  if (thinking) return;
+  mode = mode === 'ai' ? 'pvp' : 'ai'; updateUI();
+  if (mode === 'ai' && state.turn === 'b' && !gameOver) aiTurn();
+};
+$('btnFlip').onclick = flip;
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+renderer.setAnimationLoop(now => {
+  updateAnims(now);
+  if (camAnim) {
+    const k = Math.min(1, (now - camAnim.t0) / camAnim.dur), e = k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    camAnim.sph.theta = camAnim.th0 + Math.PI * e;
+    camera.position.setFromSpherical(camAnim.sph).add(controls.target);
+    if (k >= 1) camAnim = null;
+  }
+  controls.update();
+  renderer.render(scene, camera);
+});
+
+newGame();
+</script>
+</body>
+</html>

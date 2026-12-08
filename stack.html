@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>3D 블록 쌓기</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, "Malgun Gothic", sans-serif; background: #1d2230; touch-action: none; }
+  canvas { display: block; }
+  #score {
+    position: fixed; top: 24px; left: 0; right: 0; text-align: center; color: #fff;
+    font-size: 64px; font-weight: 800; text-shadow: 0 3px 12px rgba(0,0,0,.35); pointer-events: none;
+  }
+  #best { position: fixed; top: 100px; left: 0; right: 0; text-align: center; color: rgba(255,255,255,.75); font-size: 14px; pointer-events: none; }
+  #perfect {
+    position: fixed; top: 34%; left: 0; right: 0; text-align: center; color: #fff59d; font-size: 32px; font-weight: 800;
+    text-shadow: 0 2px 10px rgba(0,0,0,.4); opacity: 0; transition: opacity .2s, transform .5s; pointer-events: none;
+  }
+  #perfect.show { opacity: 1; transform: translateY(-14px); }
+  #menuBtn {
+    position: fixed; top: 12px; left: 12px; background: rgba(15,18,28,.6); color: #fff; border: 0;
+    border-radius: 8px; padding: 6px 10px; font-size: 13px; cursor: pointer; z-index: 5;
+  }
+  .overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: #fff; text-align: center; background: rgba(10,12,20,.35); gap: 10px; z-index: 4;
+  }
+  .overlay.hidden { display: none; }
+  .overlay h1 { margin: 0; font-size: 40px; text-shadow: 0 3px 12px rgba(0,0,0,.4); }
+  .overlay p { margin: 0; font-size: 16px; opacity: .9; }
+  .overlay button {
+    background: #fff; color: #1d2230; border: 0; border-radius: 999px; padding: 10px 26px;
+    font-size: 16px; font-weight: 700; cursor: pointer; margin-top: 6px;
+  }
+  .overlay button.ghost { background: transparent; color: #fff; border: 2px solid rgba(255,255,255,.7); }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<button id="menuBtn" onclick="location.href='index.html'">← 메뉴</button>
+<div id="score">0</div>
+<div id="best"></div>
+<div id="perfect">Perfect!</div>
+
+<div id="startScreen" class="overlay">
+  <h1>🧱 블록 쌓기</h1>
+  <p>움직이는 블록을 타이밍 맞춰 멈춰서 높이 쌓아봐!</p>
+  <p>클릭 · 터치 · 스페이스바</p>
+  <button id="btnStart">시작하기</button>
+</div>
+<div id="overScreen" class="overlay hidden">
+  <h1>게임 오버</h1>
+  <p id="overText"></p>
+  <button id="btnRetry">다시 하기</button>
+  <button class="ghost" onclick="location.href='index.html'">메뉴로</button>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* === 블록 쌓기 로직 === */
+const PERFECT = 0.12;
+// prev: 아래 블록, cur: 멈춘 블록 ({x,z,w,d}), axis: 'x' | 'z'
+function slice(prev, cur, axis) {
+  const size = axis === 'x' ? 'w' : 'd';
+  const delta = cur[axis] - prev[axis];
+  const overlap = prev[size] - Math.abs(delta);
+  if (overlap <= 0) return { miss: true };
+  if (Math.abs(delta) < PERFECT) return { perfect: true, placed: { ...cur, [axis]: prev[axis] } };
+  const placed = { ...cur, [size]: overlap, [axis]: prev[axis] + delta / 2 };
+  const cutSize = cur[size] - overlap;
+  const cut = { ...cur, [size]: cutSize, [axis]: placed[axis] + Math.sign(delta) * (overlap + cutSize) / 2 };
+  return { placed, cut };
+}
+
+/* === 3D 장면 === */
+const BH = 0.5, RANGE = 5.5, START = 3;
+
+const scene = new THREE.Scene();
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const VIEW = 11;
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
+function resize() {
+  const a = innerWidth / innerHeight;
+  const h = a < 1 ? VIEW / a * 0.75 : VIEW;
+  camera.left = -h * a / 2; camera.right = h * a / 2; camera.top = h / 2; camera.bottom = -h / 2;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+}
+resize(); addEventListener('resize', resize);
+const CAM_OFF = new THREE.Vector3(10, 10, 10);
+let camY = 0;
+function placeCamera() { camera.position.set(CAM_OFF.x, camY + CAM_OFF.y, CAM_OFF.z); camera.lookAt(0, camY, 0); }
+placeCamera();
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(6, 12, 3);
+scene.add(sun);
+
+const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+const hue0 = Math.random() * 360;
+const colorFor = n => new THREE.Color(`hsl(${Math.round(hue0 + n * 7) % 360}, 65%, 60%)`);
+function makeBlock(b, n) {
+  const m = new THREE.Mesh(boxGeo, new THREE.MeshLambertMaterial({ color: colorFor(n) }));
+  m.scale.set(b.w, BH, b.d); m.position.set(b.x, n * BH, b.z);
+  scene.add(m); return m;
+}
+function setBg(n) {
+  const c = new THREE.Color(`hsl(${Math.round(hue0 + n * 7 + 180) % 360}, 35%, 22%)`);
+  scene.background = c; document.body.style.background = '#' + c.getHexString();
+}
+
+/* === 게임 진행 === */
+const $ = id => document.getElementById(id);
+let stack = [], moving = null, debris = [], state = 'start', dir = 1, speed = 4, perfectStreak = 0;
+let best = 0;
+try { best = +localStorage.getItem('stack3d-best') || 0; } catch {}
+
+function resetWorld() {
+  for (const s of stack) scene.remove(s.mesh);
+  for (const d of debris) scene.remove(d.mesh);
+  if (moving) scene.remove(moving.mesh);
+  stack = []; debris = []; moving = null; perfectStreak = 0; camY = 0;
+  // 바닥 받침 (층 0)
+  const base = { x: 0, z: 0, w: START, d: START };
+  const m = makeBlock(base, 0); m.scale.y = BH * 8; m.position.y = -BH * 3.5;
+  stack.push({ ...base, mesh: m });
+  setBg(0); updateScore();
+}
+
+function spawn() {
+  const n = stack.length, top = stack[n - 1];
+  const axis = n % 2 ? 'x' : 'z';
+  const b = { x: top.x, z: top.z, w: top.w, d: top.d };
+  b[axis] = -RANGE; dir = 1;
+  speed = Math.min(4 + n * 0.12, 10);
+  moving = { ...b, axis, mesh: makeBlock(b, n) };
+}
+
+function addDebris(b, n, axis, sign) {
+  const m = makeBlock(b, n);
+  debris.push({ mesh: m, vy: 0, vx: axis === 'x' ? sign * 1.5 : 0, vz: axis === 'z' ? sign * 1.5 : 0, rx: axis === 'z' ? sign * 2 : 0, rz: axis === 'x' ? -sign * 2 : 0 });
+}
+
+function drop() {
+  const n = stack.length, top = stack[n - 1], cur = moving, axis = cur.axis;
+  const res = slice(top, cur, axis);
+  scene.remove(cur.mesh); moving = null;
+  if (res.miss) {
+    addDebris(cur, n, axis, Math.sign(cur[axis] - top[axis]) || 1);
+    return gameOver();
+  }
+  const placed = res.placed;
+  if (res.perfect) {
+    perfectStreak++;
+    if (perfectStreak >= 3) { // 연속 퍼펙트 보너스: 조금 커짐
+      placed.w = Math.min(START, placed.w + 0.15); placed.d = Math.min(START, placed.d + 0.15);
+    }
+    flashPerfect();
+  } else {
+    perfectStreak = 0;
+    addDebris(res.cut, n, axis, Math.sign(cur[axis] - top[axis]));
+  }
+  stack.push({ x: placed.x, z: placed.z, w: placed.w, d: placed.d, mesh: makeBlock(placed, n) });
+  setBg(n); updateScore(); spawn();
+}
+
+let perfTimer;
+function flashPerfect() {
+  const el = $('perfect');
+  el.textContent = perfectStreak >= 2 ? `Perfect! x${perfectStreak}` : 'Perfect!';
+  el.classList.add('show'); clearTimeout(perfTimer);
+  perfTimer = setTimeout(() => el.classList.remove('show'), 600);
+}
+
+function score() { return stack.length - 1; }
+function updateScore() {
+  $('score').textContent = score();
+  $('best').textContent = `최고 기록 ${best}`;
+}
+
+function start() {
+  resetWorld(); state = 'play';
+  $('startScreen').classList.add('hidden'); $('overScreen').classList.add('hidden');
+  spawn();
+}
+
+function gameOver() {
+  state = 'over';
+  const s = score(), isBest = s > best;
+  if (isBest) { best = s; try { localStorage.setItem('stack3d-best', best); } catch {} }
+  updateScore();
+  $('overText').textContent = isBest ? `🎉 새 최고 기록! ${s}층` : `${s}층 쌓았어 · 최고 기록 ${best}층`;
+  setTimeout(() => $('overScreen').classList.remove('hidden'), 700);
+}
+
+function tap() {
+  if (state === 'play' && moving) drop();
+}
+
+renderer.domElement.addEventListener('pointerdown', tap);
+addEventListener('keydown', e => {
+  if (e.code !== 'Space') return;
+  e.preventDefault();
+  if (state === 'play') tap();
+  else if (state === 'start' || !$('overScreen').classList.contains('hidden')) start();
+});
+$('btnStart').onclick = start;
+$('btnRetry').onclick = start;
+
+let prev = performance.now();
+renderer.setAnimationLoop(now => {
+  const dt = Math.min(0.05, (now - prev) / 1000); prev = now;
+  if (moving) {
+    const a = moving.axis;
+    moving[a] += dir * speed * dt;
+    if (moving[a] > RANGE) { moving[a] = RANGE; dir = -1; }
+    if (moving[a] < -RANGE) { moving[a] = -RANGE; dir = 1; }
+    moving.mesh.position[a] = moving[a];
+  }
+  debris = debris.filter(d => {
+    d.vy -= 18 * dt;
+    d.mesh.position.x += d.vx * dt; d.mesh.position.z += d.vz * dt; d.mesh.position.y += d.vy * dt;
+    d.mesh.rotation.x += d.rx * dt; d.mesh.rotation.z += d.rz * dt;
+    if (d.mesh.position.y < camY - 20) { scene.remove(d.mesh); return false; }
+    return true;
+  });
+  const target = Math.max(0, (stack.length - 3) * BH);
+  camY += (target - camY) * Math.min(1, dt * 4);
+  if (state === 'start') { // 시작 화면에선 천천히 회전
+    const t = now / 4000;
+    camera.position.set(Math.cos(t) * 14, camY + 10, Math.sin(t) * 14); camera.lookAt(0, camY, 0);
+  } else placeCamera();
+  renderer.render(scene, camera);
+});
+
+resetWorld();
+</script>
+</body>
+</html>
